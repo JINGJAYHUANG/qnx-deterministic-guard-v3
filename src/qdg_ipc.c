@@ -1,3 +1,6 @@
+#if defined(__QNXNTO__) && !defined(_QNX_SOURCE)
+#define _QNX_SOURCE 1
+#endif
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE 1
 #endif
@@ -13,12 +16,17 @@
 #if defined(__QNXNTO__)
 
 /* =========================================================================
- * Native QNX Neutrino SDP 8.0 Microkernel IPC Backend
+ * Native QNX OS 8.0 (Neutrino) Microkernel IPC Backend
  *   - ChannelCreate(_NTO_CHF_UNBLOCK | _NTO_CHF_DISCONNECT | _NTO_CHF_PRIVATE)
  *     deliberately omits _NTO_CHF_FIXED_PRIORITY so dynamic priority
  *     inheritance boosts the server thread to max(client priority).
- *   - TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_SEND | _NTO_TIMEOUT_REPLY)
- *     bounds worst-case client blocking and delivers _PULSE_CODE_UNBLOCK.
+ *   - Uses 64-bit rcvid_t everywhere (QNX OS 8.0 promotion from 32-bit int).
+ *   - Uses ConnectAttach(0U, ...) directly without retired <sys/netmgr.h> /
+ *     ND_LOCAL_NODE (Qnet removed in QNX OS 8.0).
+ *   - Handles _PULSE_CODE_UNBLOCK via MsgError(unblock_rcvid, -1) to preserve
+ *     the kernel's original unblock status (ETIMEDOUT, EINTR, etc.).
+ *   - Verifies CRC-32C server-side (MsgError(rcvid, EBADMSG)) so QNX and
+ *     POSIX paths exercise identical wire-fault rejection semantics.
  * ========================================================================= */
 
 typedef union qdg_qnx_recv_buf {
@@ -36,7 +44,8 @@ qdg_status_t qdg_ipc_channel_init(qdg_ipc_channel_t *ch) {
     if (ch->chid < 0) {
         return QDG_ERR_SYS;
     }
-    ch->coid_self = ConnectAttach(ND_LOCAL_NODE, 0, ch->chid, _NTO_SIDE_CHANNEL, 0);
+    /* Local node is 0U in QNX OS 8.0 (Qnet / <sys/netmgr.h> removed). */
+    ch->coid_self = ConnectAttach(0U, 0, ch->chid, _NTO_SIDE_CHANNEL, 0);
     if (ch->coid_self < 0) {
         (void)ChannelDestroy(ch->chid);
         ch->chid = -1;
@@ -85,11 +94,11 @@ qdg_status_t qdg_ipc_send(qdg_ipc_channel_t *ch,
     if (ch->closed) {
         return QDG_ERR_CLOSED;
     }
-    qdg_status_t v_st = qdg_frame_verify(req);
-    if (v_st != QDG_OK) {
-        return v_st;
-    }
 
+    /*
+     * Transmit frame verbatim over MsgSend so the SERVER enforces CRC-32C
+     * authentication and responds with MsgError(rcvid, EBADMSG) on corruption.
+     */
     if (timeout_ns > 0ULL) {
         struct sigevent ev;
         SIGEV_UNBLOCK_INIT(&ev);
@@ -139,7 +148,7 @@ qdg_status_t qdg_ipc_receive(qdg_ipc_channel_t *ch,
         return QDG_ERR_INVALID_ARG;
     }
     *out_kind = QDG_RECV_NONE;
-    out_rcvid->slot_or_rcvid = -1;
+    out_rcvid->id = (rcvid_t)-1;
     out_rcvid->generation = 0U;
 
     if (timeout_ns > 0ULL) {
@@ -154,20 +163,29 @@ qdg_status_t qdg_ipc_receive(qdg_ipc_channel_t *ch,
     qdg_qnx_recv_buf_t buf;
     memset(&buf, 0, sizeof(buf));
     struct _msg_info info;
-    int rcvid = MsgReceive(ch->chid, &buf, sizeof(buf), &info);
-    if (rcvid < 0) {
+    memset(&info, 0, sizeof(info));
+    rcvid_t rcvid = MsgReceive(ch->chid, &buf, sizeof(buf), &info);
+    if (rcvid < (rcvid_t)0) {
         if (errno == ETIMEDOUT) {
             return QDG_ERR_TIMEOUT;
         }
         return QDG_ERR_SYS;
     }
-    if (rcvid == 0) {
+    if (rcvid == (rcvid_t)0) {
         if (buf.pulse.code == _PULSE_CODE_UNBLOCK) {
-            (void)MsgError(buf.pulse.value.sival_int, ETIMEDOUT);
+            /*
+             * Extract full 64-bit rcvid_t via sival_ptr (64-bit on QNX OS 8.0)
+             * and pass -1 to MsgError so the kernel preserves the client's
+             * exact unblock reason (ETIMEDOUT, EINTR, etc.).
+             */
+            rcvid_t unblock_rcvid = (rcvid_t)(intptr_t)buf.pulse.value.sival_ptr;
+            (void)MsgError(unblock_rcvid, -1);
             atomic_fetch_add_explicit(&ch->client_unblocks, 1ULL, memory_order_relaxed);
             out_pulse->code = QDG_PULSE_CLIENT_UNBLOCK;
             out_pulse->priority = (uint8_t)info.priority;
-            out_pulse->value = buf.pulse.value.sival_int;
+            out_pulse->reserved = 0U;
+            out_pulse->value = (int32_t)(unblock_rcvid & 0x7FFFFFFFLL);
+            out_pulse->rcvid_value = unblock_rcvid;
             *out_kind = QDG_RECV_PULSE;
             return QDG_OK;
         }
@@ -177,7 +195,9 @@ qdg_status_t qdg_ipc_receive(qdg_ipc_channel_t *ch,
         }
         out_pulse->code = buf.pulse.code;
         out_pulse->priority = (uint8_t)info.priority;
+        out_pulse->reserved = 0U;
         out_pulse->value = buf.pulse.value.sival_int;
+        out_pulse->rcvid_value = (rcvid_t)buf.pulse.value.sival_int;
         *out_kind = QDG_RECV_PULSE;
         return QDG_OK;
     }
@@ -190,7 +210,7 @@ qdg_status_t qdg_ipc_receive(qdg_ipc_channel_t *ch,
     }
 
     *out_msg = buf.frame;
-    out_rcvid->slot_or_rcvid = rcvid;
+    out_rcvid->id = rcvid;
     *out_kind = QDG_RECV_MESSAGE;
     return QDG_OK;
 }
@@ -198,10 +218,10 @@ qdg_status_t qdg_ipc_receive(qdg_ipc_channel_t *ch,
 qdg_status_t qdg_ipc_reply(qdg_ipc_channel_t *ch,
                            qdg_rcvid_t rcvid,
                            const qdg_frame_t *rep) {
-    if (ch == NULL || rep == NULL || rcvid.slot_or_rcvid <= 0) {
+    if (ch == NULL || rep == NULL || rcvid.id <= (rcvid_t)0) {
         return QDG_ERR_INVALID_ARG;
     }
-    if (MsgReply(rcvid.slot_or_rcvid, 0, rep, sizeof(*rep)) < 0) {
+    if (MsgReply(rcvid.id, 0L, rep, sizeof(*rep)) < 0) {
         return QDG_ERR_SYS;
     }
     atomic_fetch_add_explicit(&ch->msg_handled_ok, 1ULL, memory_order_relaxed);
@@ -211,10 +231,10 @@ qdg_status_t qdg_ipc_reply(qdg_ipc_channel_t *ch,
 qdg_status_t qdg_ipc_error(qdg_ipc_channel_t *ch,
                            qdg_rcvid_t rcvid,
                            int err_code) {
-    if (ch == NULL || rcvid.slot_or_rcvid <= 0) {
+    if (ch == NULL || rcvid.id <= (rcvid_t)0) {
         return QDG_ERR_INVALID_ARG;
     }
-    if (MsgError(rcvid.slot_or_rcvid, err_code) < 0) {
+    if (MsgError(rcvid.id, err_code) < 0) {
         return QDG_ERR_SYS;
     }
     return QDG_OK;
@@ -224,8 +244,9 @@ qdg_status_t qdg_ipc_error(qdg_ipc_channel_t *ch,
 
 /* =========================================================================
  * Portable Host POSIX Synchronous Rendezvous + Priority Pulse Fallback
- *   - Models QNX Neutrino STATE_SEND / STATE_REPLY / _PULSE_CODE_UNBLOCK
- *     with zero heap allocations and monotonic CLOCK_MONOTONIC timeouts.
+ *   - Models QNX OS 8.0 64-bit rcvid_t, STATE_SEND / STATE_REPLY,
+ *     server-side CRC-32C EBADMSG rejection, and _PULSE_CODE_UNBLOCK
+ *     with zero heap allocations and CLOCK_MONOTONIC timeouts.
  * ========================================================================= */
 
 static int qdg_cond_init_monotonic(pthread_cond_t *cv) {
@@ -270,7 +291,8 @@ static int qdg_cond_wait_until_ns(pthread_cond_t *cv,
 static void qdg_insert_pulse_locked(qdg_ipc_channel_t *ch,
                                     uint8_t priority,
                                     int8_t code,
-                                    int32_t value) {
+                                    int32_t value,
+                                    int64_t rcvid_value) {
     if (ch->pulse_count >= QDG_POSIX_PULSE_CAP) {
         return;
     }
@@ -284,6 +306,7 @@ static void qdg_insert_pulse_locked(qdg_ipc_channel_t *ch,
     ch->pulses[pos].priority = priority;
     ch->pulses[pos].reserved = 0U;
     ch->pulses[pos].value = value;
+    ch->pulses[pos].rcvid_value = rcvid_value;
     ch->pulse_count += 1U;
 }
 
@@ -393,9 +416,13 @@ qdg_status_t qdg_ipc_send(qdg_ipc_channel_t *ch,
             if (wrc == ETIMEDOUT &&
                 (slot->state == QDG_SLOT_SEND_PENDING || slot->state == QDG_SLOT_IN_REPLY)) {
                 if (slot->state == QDG_SLOT_IN_REPLY) {
-                    /* Synthesize QNX _PULSE_CODE_UNBLOCK so server releases client cleanly */
+                    int64_t synthetic_rcvid = ((int64_t)slot->generation << 32) | (int64_t)(slot_idx + 1U);
                     qdg_insert_pulse_locked(
-                        ch, req->priority, QDG_PULSE_CLIENT_UNBLOCK, (int32_t)(slot_idx + 1U)
+                        ch,
+                        req->priority,
+                        QDG_PULSE_CLIENT_UNBLOCK,
+                        (int32_t)(slot_idx + 1U),
+                        synthetic_rcvid
                     );
                     atomic_fetch_add_explicit(&ch->client_unblocks, 1ULL, memory_order_relaxed);
                     (void)pthread_cond_signal(&ch->server_cv);
@@ -451,7 +478,7 @@ qdg_status_t qdg_ipc_send_pulse(qdg_ipc_channel_t *ch,
         (void)pthread_mutex_unlock(&ch->lock);
         return QDG_ERR_CAPACITY;
     }
-    qdg_insert_pulse_locked(ch, priority, code, value);
+    qdg_insert_pulse_locked(ch, priority, code, value, (int64_t)value);
     atomic_fetch_add_explicit(&ch->pulses_delivered, 1ULL, memory_order_relaxed);
     (void)pthread_cond_signal(&ch->server_cv);
     (void)pthread_mutex_unlock(&ch->lock);
@@ -484,7 +511,7 @@ qdg_status_t qdg_ipc_receive(qdg_ipc_channel_t *ch,
         return QDG_ERR_INVALID_ARG;
     }
     *out_kind = QDG_RECV_NONE;
-    out_rcvid->slot_or_rcvid = -1;
+    out_rcvid->id = -1LL;
     out_rcvid->generation = 0U;
 
     const uint64_t deadline_ns = (timeout_ns > 0ULL)
@@ -525,7 +552,8 @@ qdg_status_t qdg_ipc_receive(qdg_ipc_channel_t *ch,
 
             slot->state = QDG_SLOT_IN_REPLY;
             *out_msg = candidate;
-            out_rcvid->slot_or_rcvid = (int)(msg_idx + 1U);
+            /* Pack generation into upper 32 bits to mirror QNX OS 8.0 64-bit rcvid_t */
+            out_rcvid->id = ((int64_t)gen << 32) | (int64_t)(msg_idx + 1U);
             out_rcvid->generation = gen;
             *out_kind = QDG_RECV_MESSAGE;
             (void)pthread_mutex_unlock(&ch->lock);
@@ -554,14 +582,17 @@ qdg_status_t qdg_ipc_receive(qdg_ipc_channel_t *ch,
 qdg_status_t qdg_ipc_reply(qdg_ipc_channel_t *ch,
                            qdg_rcvid_t rcvid,
                            const qdg_frame_t *rep) {
-    if (ch == NULL || rep == NULL || !ch->initialized ||
-        rcvid.slot_or_rcvid <= 0 ||
-        (size_t)rcvid.slot_or_rcvid > QDG_POSIX_SLOT_CAP) {
+    if (ch == NULL || rep == NULL || !ch->initialized || rcvid.id <= 0LL) {
         return QDG_ERR_INVALID_ARG;
     }
+    uint64_t low = (uint64_t)rcvid.id & 0xFFFFFFFFULL;
+    if (low == 0ULL || low > QDG_POSIX_SLOT_CAP) {
+        return QDG_ERR_INVALID_ARG;
+    }
+    size_t idx = (size_t)(low - 1ULL);
 
     (void)pthread_mutex_lock(&ch->lock);
-    qdg_posix_slot_t *slot = &ch->slots[(size_t)(rcvid.slot_or_rcvid - 1)];
+    qdg_posix_slot_t *slot = &ch->slots[idx];
     if (slot->generation != rcvid.generation || slot->state != QDG_SLOT_IN_REPLY) {
         (void)pthread_mutex_unlock(&ch->lock);
         return QDG_ERR_UNBLOCKED;
@@ -577,14 +608,17 @@ qdg_status_t qdg_ipc_reply(qdg_ipc_channel_t *ch,
 qdg_status_t qdg_ipc_error(qdg_ipc_channel_t *ch,
                            qdg_rcvid_t rcvid,
                            int err_code) {
-    if (ch == NULL || !ch->initialized ||
-        rcvid.slot_or_rcvid <= 0 ||
-        (size_t)rcvid.slot_or_rcvid > QDG_POSIX_SLOT_CAP) {
+    if (ch == NULL || !ch->initialized || rcvid.id <= 0LL) {
         return QDG_ERR_INVALID_ARG;
     }
+    uint64_t low = (uint64_t)rcvid.id & 0xFFFFFFFFULL;
+    if (low == 0ULL || low > QDG_POSIX_SLOT_CAP) {
+        return QDG_ERR_INVALID_ARG;
+    }
+    size_t idx = (size_t)(low - 1ULL);
 
     (void)pthread_mutex_lock(&ch->lock);
-    qdg_posix_slot_t *slot = &ch->slots[(size_t)(rcvid.slot_or_rcvid - 1)];
+    qdg_posix_slot_t *slot = &ch->slots[idx];
     if (slot->generation != rcvid.generation || slot->state != QDG_SLOT_IN_REPLY) {
         (void)pthread_mutex_unlock(&ch->lock);
         return QDG_ERR_UNBLOCKED;

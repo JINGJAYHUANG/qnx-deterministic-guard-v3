@@ -1,3 +1,6 @@
+#if defined(__QNXNTO__) && !defined(_QNX_SOURCE)
+#define _QNX_SOURCE 1
+#endif
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE 1
 #endif
@@ -6,6 +9,7 @@
 #endif
 
 #include "qnx_detguard.h"
+#include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,20 +20,31 @@
 
 /* Static zero-heap storage for benchmark worker state */
 typedef struct qdg_bench_ctx {
-    qdg_ipc_channel_t channel;
-    qdg_ring_t        ring;
-    qdg_watchdog_t    watchdog;
-    uint32_t          rounds;
-    uint64_t          latencies_ns[BENCH_IPC_ROUNDS];
-    atomic_bool       server_ready;
-    int               server_rc;
+    qdg_ipc_channel_t   channel;
+    qdg_ring_t          ring;
+    qdg_watchdog_t      watchdog;
+    qdg_sched_sandbox_t sandbox;
+    qdg_cpu_watchdog_t  cpu_wd;
+    int16_t             aeb_task_id;
+    int16_t             hmi_task_id;
+    uint32_t            rounds;
+    uint64_t            latencies_ns[BENCH_IPC_ROUNDS];
+    pthread_mutex_t     ready_mtx;
+    pthread_cond_t      ready_cv;
+    bool                server_ready;
+    int                 server_rc;
 } qdg_bench_ctx_t;
 
 static qdg_bench_ctx_t g_bench;
 
 static void *server_worker(void *arg) {
     qdg_bench_ctx_t *ctx = (qdg_bench_ctx_t *)arg;
-    atomic_store_explicit(&ctx->server_ready, true, memory_order_release);
+
+    /* Signal main thread via condition variable — zero busy-spin starvation */
+    (void)pthread_mutex_lock(&ctx->ready_mtx);
+    ctx->server_ready = true;
+    (void)pthread_cond_signal(&ctx->ready_cv);
+    (void)pthread_mutex_unlock(&ctx->ready_mtx);
 
     for (;;) {
         qdg_recv_kind_t kind = QDG_RECV_NONE;
@@ -50,11 +65,14 @@ static void *server_worker(void *arg) {
             if (pulse.code == QDG_PULSE_SHUTDOWN) {
                 break;
             }
+            if (pulse.code == QDG_PULSE_CPU_OVERRUN) {
+                qdg_watchdog_record_cpu_overrun(&ctx->watchdog, 101U, qdg_clock_now_ns());
+            }
             continue;
         }
         if (kind == QDG_RECV_MESSAGE) {
-            uint64_t now = qdg_clock_now_ns();
-            (void)qdg_watchdog_ingest_frame(&ctx->watchdog, &req, now);
+            uint64_t t_enter = qdg_clock_now_ns();
+            (void)qdg_watchdog_ingest_frame(&ctx->watchdog, &req, t_enter);
 
             qdg_frame_t rep;
             uint64_t ack_val = req.seq_no;
@@ -63,10 +81,18 @@ static void *server_worker(void *arg) {
                                  req.priority,
                                  0U,
                                  req.seq_no,
-                                 now,
+                                 t_enter,
                                  &ack_val,
                                  sizeof(ack_val));
             (void)qdg_ipc_reply(&ctx->channel, rcvid, &rep);
+
+            uint64_t exec_ns = qdg_ns_delta(t_enter, qdg_clock_now_ns());
+            bool throttled = false;
+            (void)qdg_sporadic_account_slice(&ctx->sandbox,
+                                             ctx->aeb_task_id,
+                                             exec_ns,
+                                             t_enter,
+                                             &throttled);
         }
     }
     ctx->server_rc = 0;
@@ -86,7 +112,8 @@ static void *ring_producer_worker(void *arg) {
                              &seq,
                              sizeof(seq));
         while (qdg_ring_push(ring, &frame) == QDG_ERR_RING_FULL) {
-            /* Busy-spin bounded backpressure in SPSC throughput test */
+            /* Yield / bounded 1 us timed backoff so SCHED_FIFO never starves consumer */
+            qdg_sleep_ns(1000ULL);
         }
     }
     return NULL;
@@ -108,7 +135,13 @@ int main(int argc, char **argv) {
 
     memset(&g_bench, 0, sizeof(g_bench));
     g_bench.rounds = BENCH_IPC_ROUNDS;
-    atomic_init(&g_bench.server_ready, false);
+    g_bench.server_ready = false;
+
+    if (pthread_mutex_init(&g_bench.ready_mtx, NULL) != 0 ||
+        pthread_cond_init(&g_bench.ready_cv, NULL) != 0) {
+        fprintf(stderr, "Failed to init readiness sync primitives\n");
+        return 1;
+    }
 
     qdg_ring_init(&g_bench.ring);
     uint64_t t0 = qdg_clock_now_ns();
@@ -117,7 +150,7 @@ int main(int argc, char **argv) {
                                    101U,
                                    "brake_actuator_ctrl",
                                    63U,
-                                   50000000ULL, /* 50 ms host safety window */
+                                   50000000ULL,
                                    3U,
                                    t0) != QDG_OK) {
         fprintf(stderr, "Failed to register watchdog task\n");
@@ -129,14 +162,61 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    pthread_t srv_tid;
-    if (pthread_create(&srv_tid, NULL, server_worker, &g_bench) != 0) {
+    /* Wire QNX OS 8.0 SCHED_SPORADIC budgeting + CLOCK_THREAD_CPUTIME_ID + procmgr_ability live */
+    if (qdg_sched_init(&g_bench.sandbox, t0) != QDG_OK ||
+        qdg_sporadic_register(&g_bench.sandbox, "Safety_AEB", 63, 20,
+                              100000000ULL, 50000000ULL, 1, t0, &g_bench.aeb_task_id) != QDG_OK ||
+        qdg_sporadic_register(&g_bench.sandbox, "Cockpit_HMI", 30, 10,
+                              100000000ULL, 25000000ULL, 1, t0, &g_bench.hmi_task_id) != QDG_OK) {
+        fprintf(stderr, "Failed to configure SCHED_SPORADIC tasks\n");
         qdg_ipc_channel_destroy(&g_bench.channel);
         return 1;
     }
-    while (!atomic_load_explicit(&g_bench.server_ready, memory_order_acquire)) {
-        /* Wait for worker thread readiness */
+
+    if (qdg_cpu_watchdog_arm(&g_bench.cpu_wd,
+                             &g_bench.channel,
+                             g_bench.aeb_task_id,
+                             63U,
+                             500000000ULL) != QDG_OK) {
+        fprintf(stderr, "Failed to arm CLOCK_THREAD_CPUTIME_ID watchdog\n");
+        qdg_ipc_channel_destroy(&g_bench.channel);
+        return 1;
     }
+
+    /* Lock process abilities BEFORE entering cyclic control loop & verify fork() -> EPERM */
+    if (qdg_sandbox_lock_least_privilege(&g_bench.sandbox) != QDG_OK) {
+        fprintf(stderr, "Failed to lock procmgr_ability sandbox\n");
+        qdg_cpu_watchdog_disarm(&g_bench.cpu_wd);
+        qdg_ipc_channel_destroy(&g_bench.channel);
+        return 1;
+    }
+    int fork_err = 0;
+    qdg_status_t fork_st = qdg_sandbox_guarded_fork(&g_bench.sandbox, &fork_err);
+    bool fork_denied_eperm = (fork_st == QDG_ERR_EPERM && fork_err == EPERM);
+
+    pthread_attr_t srv_attr;
+    if (qdg_sporadic_configure_pthread_attr(&g_bench.sandbox, g_bench.aeb_task_id, &srv_attr) != QDG_OK) {
+        fprintf(stderr, "Failed to configure sporadic pthread attributes\n");
+        qdg_cpu_watchdog_disarm(&g_bench.cpu_wd);
+        qdg_ipc_channel_destroy(&g_bench.channel);
+        return 1;
+    }
+
+    pthread_t srv_tid;
+    if (pthread_create(&srv_tid, &srv_attr, server_worker, &g_bench) != 0) {
+        (void)pthread_attr_destroy(&srv_attr);
+        qdg_cpu_watchdog_disarm(&g_bench.cpu_wd);
+        qdg_ipc_channel_destroy(&g_bench.channel);
+        return 1;
+    }
+    (void)pthread_attr_destroy(&srv_attr);
+
+    /* Condition-variable wait (zero busy-spin) */
+    (void)pthread_mutex_lock(&g_bench.ready_mtx);
+    while (!g_bench.server_ready) {
+        (void)pthread_cond_wait(&g_bench.ready_cv, &g_bench.ready_mtx);
+    }
+    (void)pthread_mutex_unlock(&g_bench.ready_mtx);
 
     /* 1. Measure synchronous MsgSend -> CRC32C -> Watchdog -> MsgReply RTT */
     for (uint32_t i = 0U; i < g_bench.rounds; ++i) {
@@ -161,13 +241,16 @@ int main(int argc, char **argv) {
             return 1;
         }
         g_bench.latencies_ns[i] = qdg_ns_delta(start_ns, end_ns);
-        /* Drain ring periodically so black-box ring stays non-full */
         qdg_frame_t drained;
         (void)qdg_ring_pop(&g_bench.ring, &drained);
     }
 
+    bool cpu_overrun = false;
+    (void)qdg_cpu_watchdog_check(&g_bench.cpu_wd, &g_bench.channel, 0ULL, &cpu_overrun);
+
     (void)qdg_ipc_send_pulse(&g_bench.channel, 63U, QDG_PULSE_SHUTDOWN, 0);
     (void)pthread_join(srv_tid, NULL);
+    qdg_cpu_watchdog_disarm(&g_bench.cpu_wd);
     qdg_ipc_channel_destroy(&g_bench.channel);
 
     /* 2. Measure concurrent SPSC lock-free ring throughput + CRC-32C verification */
@@ -188,10 +271,16 @@ int main(int argc, char **argv) {
                 return 1;
             }
             verified_frames += 1ULL;
+        } else {
+            /* Yield / bounded 1 us timed backoff (zero busy-spin) */
+            qdg_sleep_ns(1000ULL);
         }
     }
     (void)pthread_join(prod_tid, NULL);
     uint64_t ring_elapsed_ns = qdg_ns_delta(ring_t0, qdg_clock_now_ns());
+
+    (void)pthread_cond_destroy(&g_bench.ready_cv);
+    (void)pthread_mutex_destroy(&g_bench.ready_mtx);
 
     qsort(g_bench.latencies_ns, g_bench.rounds, sizeof(uint64_t), cmp_u64);
     uint64_t p50_ns = g_bench.latencies_ns[g_bench.rounds / 2U];
@@ -202,7 +291,8 @@ int main(int argc, char **argv) {
 
     if (json_mode) {
         printf("{\n");
-        printf("  \"engine\": \"qnx_detguard_v2\",\n");
+        printf("  \"engine\": \"%s\",\n", QDG_ENGINE_NAME);
+        printf("  \"version\": \"%s\",\n", QDG_VERSION_STR);
         printf("  \"execution_backend\": \"%s\",\n", qdg_backend_name());
         printf("  \"is_native_qnx_neutrino_target\": %s,\n",
 #if defined(__QNXNTO__)
@@ -212,8 +302,19 @@ int main(int argc, char **argv) {
 #endif
         );
         printf("  \"runtime_heap_allocations\": 0,\n");
+        printf("  \"rcvid_bits\": %u,\n", (unsigned)(sizeof(qdg_native_rcvid_t) * 8U));
         printf("  \"frame_wire_bytes\": %u,\n", (unsigned)sizeof(qdg_frame_t));
         printf("  \"rfc3720_crc32c_check_hex\": \"0x%08" PRIX32 "\",\n", ietf_crc);
+        printf("  \"scheduler_policy\": \"SCHED_SPORADIC\",\n");
+        printf("  \"system_reserve_pct\": %u,\n", (unsigned)g_bench.sandbox.system_reserve_pct);
+        printf("  \"sporadic_throttles\": %" PRIu64 ",\n", g_bench.sandbox.total_throttles);
+        printf("  \"cpu_watchdog_overruns\": %" PRIu64 ",\n", g_bench.cpu_wd.overruns_detected);
+        printf("  \"sandbox_abilities_locked\": %s,\n",
+               g_bench.sandbox.abilities_locked ? "true" : "false");
+        printf("  \"sandbox_enforcement_mode\": \"%s\",\n",
+               qdg_sandbox_enforcement_mode());
+        printf("  \"sandbox_fork_denied_eperm\": %s,\n",
+               fork_denied_eperm ? "true" : "false");
         printf("  \"ipc_rendezvous_rounds\": %" PRIu32 ",\n", g_bench.rounds);
         printf("  \"ipc_rtt_p50_ns\": %" PRIu64 ",\n", p50_ns);
         printf("  \"ipc_rtt_p99_ns\": %" PRIu64 ",\n", p99_ns);
@@ -224,8 +325,16 @@ int main(int argc, char **argv) {
                qdg_safety_state_str(g_bench.watchdog.state));
         printf("}\n");
     } else {
-        printf("QNX-DeterministicGuard v2.0 (%s)\n", qdg_backend_name());
+        printf("QNX-DeterministicGuard v%s (%s)\n", QDG_VERSION_STR, qdg_backend_name());
         printf("  RFC 3720 CRC-32C(\"123456789\") : 0x%08" PRIX32 "\n", ietf_crc);
+        printf("  QNX 8.0 rcvid_t Width         : %u-bit\n",
+               (unsigned)(sizeof(qdg_native_rcvid_t) * 8U));
+        printf("  SCHED_SPORADIC Reserve        : %u%% System reserve (throttles=%" PRIu64 ")\n",
+               (unsigned)g_bench.sandbox.system_reserve_pct, g_bench.sandbox.total_throttles);
+        printf("  procmgr_ability Sandbox       : locked=%s, fork_EPERM=%s (%s)\n",
+               g_bench.sandbox.abilities_locked ? "true" : "false",
+               fork_denied_eperm ? "true" : "false",
+               qdg_sandbox_enforcement_mode());
         printf("  IPC Rendezvous (%u rounds)  : P50=%" PRIu64 " ns, P99=%" PRIu64 " ns, Max=%" PRIu64 " ns\n",
                g_bench.rounds, p50_ns, p99_ns, max_ns);
         printf("  Lock-Free SPSC Ring           : %" PRIu64 " CRC-verified frames in %" PRIu64 " ns\n",

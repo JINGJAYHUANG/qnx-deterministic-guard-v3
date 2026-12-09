@@ -1,145 +1,243 @@
-# Hands-On QNX SDP 8.0 Engineering Codelab: Zero-Allocation Deterministic Microkernel IPC, Adaptive Partitioning & Least-Privilege Safety Systems
+# QNX 7.x → QNX OS 8.0 Determinism, Resource Manager & Security Migration Lab
 
-**Target Bonus Track**: QNX Global Hackathon 2026 — *Best Codelab or Tutorial (`$3,500`)* & *Best Use of QNX-Specific Technologies (`$3,500`)*  
-**Estimated Completion Time**: 45 Minutes (6 Interactive Labs + Automated Self-Grading Lab Verifier)  
-**Hardware Required**: **None!** Runs natively on **QNX SDP 8.0 inside QEMU (`mkqnximage --run`)**, Raspberry Pi 4B/5, or any `macOS` / `Linux` laptop via our cycle-accurate POSIX rendezvous twin.
+**Project**: `QNX-DeterministicGuard` (`qnx_detguard` v3.0)  
+**Target Tracks**: QNX Global Hackathon 2026 — *Best Codelab or Tutorial (`$3,500`)* & *Best Use of QNX-Specific Technologies (`$3,500`)*  
+**Estimated Completion Time**: 45 Minutes (5 Progressive Migration & Architecture Labs + Automated Behavioral & ABI Grader)  
+**Hardware Required**: **None!** Runs natively on **QNX SDP 8.0 inside QEMU (`mkqnximage --run`)**, Raspberry Pi 4B/5 (`aarch64le`), or any `macOS` / `Linux` laptop via our zero-heap POSIX + 2-process loopback twin.
 
 ---
 
-## Learning Objectives
+## Why This Migration Lab Exists
 
-By completing all 6 labs in this codelab, you will build, inspect, and mathematically verify a safety-critical real-time C11 supervisor for **QNX Neutrino 8.0** that eliminates the five deadliest embedded OS failure modes:
+Teams porting safety-critical automotive ADAS, medical robotics, and industrial control code from **QNX Neutrino 7.x** (or Linux) onto **BlackBerry QNX OS 8.0 (`QNX Everywhere`)** repeatedly hit **five silent compile, ABI, scheduling, and security landmines**:
 
-```
-┌─────────────────────────────────────────────────────────────────────────────────┐
-│                 5 REAL-TIME FAILURE MODES ELIMINATED IN THIS CODELAB            │
-├───────┬─────────────────────────────────────┬───────────────────────────────────┤
-│ Lab 1 │ Priority Inversion on IPC Channels  │ Omit _NTO_CHF_FIXED_PRIORITY      │
-│ Lab 2 │ Stranded Clients in STATE_REPLY     │ _NTO_CHF_UNBLOCK + MsgError()     │
-│ Lab 3 │ Mutual MsgSend() Deadly Embrace     │ Upward 8B MsgSendPulse() DAG      │
-│ Lab 4 │ Heap Jitter & False Cache Sharing   │ 0-malloc 64B _Alignas(64) Ring    │
-│ Lab 5 │ Runaway Thread Starving System/AEB  │ QNX APS Budget + procmgr_ability  │
-└───────┴─────────────────────────────────────┴───────────────────────────────────┘
-```
+| Lab | QNX 7.x / Naive Code Landmine | Authentic QNX OS 8.0 Replacement (This Repo) | Behavioral Verification |
+|---|---|---|---|
+| **Lab 1** | 32-bit `int rcvid` truncation, retired `<sys/netmgr.h>` (`ND_LOCAL_NODE`), `_NTO_CHF_FIXED_PRIORITY` priority inversion, hardcoded `MsgError(sival_int, ETIMEDOUT)`, client-side CRC skip | 64-bit **`rcvid_t`**, `ConnectAttach(0U, ...)`, dynamic priority inheritance, **`MsgError(unblock_rcvid, -1)`** via `sival_ptr`, server-side **`EBADMSG`** CRC-32C rejection (`src/qdg_ipc.c`) | `./build/test_qdg_unit --lab 1` + `scripts/qnx8_abi_check.py` |
+| **Lab 2** | **Discontinued QNX 7.x APS (`<sys/sched_aps.h>` / `SchedCtl(SCHED_APS_CREATE_PARTITION)`)** — hard-fails compilation on QNX SDP 8.0! | **`SCHED_SPORADIC`** (`sched_ss_low_priority`, `sched_ss_repl_period`, `sched_ss_init_budget`, `sched_ss_max_repl`) + **`>= 10%`** System reserve + **`CLOCK_THREAD_CPUTIME_ID`** (`src/qdg_sched_sandbox.c`) | `./build/test_qdg_unit --lab 2` |
+| **Lab 3** | Broken `procmgr_ability(0, ADN_NONROOT\|AOP_DENY\|AOP_LOCK, AID_FORK, ...)` — flags alone have ability ID `0 == PROCMGR_AID_EOL` and drop **ZERO** privileges (and skip `root`!) | Bitwise-OR **`PROCMGR_ADN_ROOT \| PROCMGR_ADN_NONROOT \| PROCMGR_AOP_DENY \| PROCMGR_AOP_LOCK`** into **every** `PROCMGR_AID_*` (`FORK`, `SPAWN`, `MEM_ADD`, `MEM_PHYS`, `IO`, `PATHSPACE`) + `TimerCreate(CLOCK_THREAD_CPUTIME_ID)` overrun pulse (`src/qdg_sched_sandbox.c`) | `./build/test_qdg_unit --lab 3` + `scripts/qnx8_abi_check.py` |
+| **Lab 4** | Heap jitter (`malloc`/`free`), false cache-line sharing, and tight `while` busy-spins that starve lower-priority threads under `SCHED_FIFO` | 0-heap 64-byte `_Static_assert` RFC 3720 CRC-32C frames, `_Alignas(64)` lock-free SPSC ring, condition-variable / `nanosleep` waits, latching `SAFE_HALT` watchdog (`src/qdg_crc32c.c`, `src/qdg_ring.c`, `src/qdg_watchdog.c`, `src/qdg_main.c`) | `./build/test_qdg_unit --lab 4` + `nm -u` 0-heap check |
+| **Lab 5** | Single-process threads sharing memory instead of microkernel fault isolation | Authentic QNX OS 8.0 **`/dev/detguard` Resource Manager** (`resmgr_attach`, `dispatch_create`, `iofunc_attr_init`, `iofunc_read_verify`/`write_verify`, `SETIOV`, `_RESMGR_NPARTS`) + true **2-process** `name_attach`/`name_open` client/server fault injection (`src/qdg_resmgr.c`, `src/qdg_server.c`, `src/qdg_client.c`) | `./build/test_qdg_unit --lab 5` + live `qdg_server`/`qdg_client` |
 
-At any point, run the **Automated Codelab Grader** to check your environment and verify all 6 labs:
+Run the **Behavioral Codelab & QNX OS 8.0 ABI Grader** at any time:
 ```bash
 python3 scripts/run_codelab_grader.py
 ```
 
 ---
 
-## Lab 0: Booting QNX SDP 8.0 on QEMU (Zero Hardware) & Host Setup (5 min)
+## Lab 0: Environment Setup — QNX SDP 8.0 QEMU Target or Host POSIX Twin (5 min)
 
-### Option A: Native QNX SDP 8.0 inside QEMU (`x86_64` or `aarch64le`)
-1. Claim your free non-commercial **QNX Everywhere** license on `qnx.com` and install **QNX SDP 8.0** via QNX Software Center.
-2. Source the QNX compiler toolchain (`qcc`) and boot a local QEMU virtual target:
+### Option A: Native QNX SDP 8.0 on QEMU (`x86_64` or `aarch64le`)
+1. Claim a free non-commercial **QNX Everywhere (SDP 8.0)** license via myQNX and install **QNX SDP 8.0** using QNX Software Center.
+2. Source the QNX toolchain and boot an ephemeral QEMU target:
    ```bash
    source ~/qnx800/qnxsdp-env.sh
    mkdir -p ~/qnx_qemu_ws && cd ~/qnx_qemu_ws
    mkqnximage --type=qemu --arch=x86_64 --ssh-ident=$HOME/.ssh/id_ed25519.pub
    mkqnximage --run
    ```
-3. Cross-compile `qnx_detguard` with zero warnings and copy the binary to QEMU:
+3. Cross-compile all four zero-heap v3.0 binaries (`qdg_bench`, `test_qdg_unit`, `qdg_server`, `qdg_client`) with `-std=c11 -Wall -Wextra -Werror -O2 -pedantic`:
    ```bash
    make qnx-x86_64
-   scp -o User=root build/qdg_bench_nto_x86_64 <qemu-ip>:/tmp/qdg_bench
-   ssh root@<qemu-ip> "/tmp/qdg_bench --json"
+   # Or for Raspberry Pi 4B / 5:
+   # make qnx-aarch64
    ```
-
-### Option B: Instant Host POSIX Twin (`macOS` / `Linux` CI)
-No SDP installed yet? Compile and run the exact ISO C11 state machines locally in `< 1` second:
-```bash
-make clean test
-```
-
----
-
-## Lab 1: Preserving Microkernel Priority Inheritance on `MsgSend()` (8 min)
-
-### Why Linux Porting Habits Break QNX Determinism
-In QNX Neutrino 8.0, synchronous message passing (`MsgSend -> MsgReceive -> MsgReply`) automatically transfers the client's scheduling priority to the server thread **by default**. If an Autonomous Emergency Braking (`AEB`, priority `63`) client sends a brake command to a Sensor Fusion server idling at priority `10`, the microkernel immediately boosts the server to priority `63` so a priority `25` telemetry logger cannot preempt it.
-
-**The Trap**: Developers frequently copy `ChannelCreate(_NTO_CHF_FIXED_PRIORITY)` from legacy snippets without realizing **`_NTO_CHF_FIXED_PRIORITY` disables priority inheritance!**
-
-```
-BROKEN (_NTO_CHF_FIXED_PRIORITY set):
-  AEB (prio 63) ──MsgSend──► SensorServer stays at prio 10 ◄── PREEMPTED by Logger (prio 25)!
-
-CORRECT (src/qdg_ipc.c):
-  AEB (prio 63) ──MsgSend──► SensorServer boosted to prio 63 ──► Deterministic 185 us reply!
-```
-
-### Hands-On Verification (`src/qdg_ipc.c`)
-Inspect `qdg_ipc_channel_init()` in `src/qdg_ipc.c`:
-```c
-/* Deliberately omit _NTO_CHF_FIXED_PRIORITY so QNX boosts server priority to client! */
-const unsigned flags = _NTO_CHF_UNBLOCK | _NTO_CHF_DISCONNECT | _NTO_CHF_PRIVATE;
-ch->chid = ChannelCreate(flags);
-```
-
----
-
-## Lab 2: Unblocking Timed-Out Clients from `STATE_REPLY` (8 min)
-
-### Understanding `STATE_SEND` vs. `STATE_REPLY`
-When a client arms `TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_SEND | _NTO_TIMEOUT_REPLY, ...)`:
-- If the server has **not** called `MsgReceive()` yet (`STATE_SEND`), the kernel unblocks the client automatically when the timer fires.
-- If the server **already** called `MsgReceive()` (`STATE_REPLY`), the server holds the client's `rcvid`! To prevent memory corruption while the server might still write into the client's reply buffer, QNX sends a kernel pulse `_PULSE_CODE_UNBLOCK` to the server instead of yanking the client out unilaterally.
-
-**Mandatory Server Contract (`src/qdg_ipc.c`)**:
-```c
-if (rcvid == 0 && buf.pulse.code == _PULSE_CODE_UNBLOCK) {
-    /* Release the timed-out client cleanly from STATE_REPLY */
-    (void)MsgError(buf.pulse.value.sival_int, ETIMEDOUT);
-    atomic_fetch_add_explicit(&ch->client_unblocks, 1ULL, memory_order_relaxed);
-}
-```
-Our C11 test `test_ipc_priority_pulses_crc_and_timeout_unblock` injects a `40 ms` server stall against an `8 ms` client timeout and proves the client unblocks in `8 ms` with `QDG_ERR_TIMEOUT` while keeping the channel healthy for subsequent messages!
-
----
-
-## Lab 3: Eliminating `MsgSend` Deadlocks via 8-Byte Priority Pulses (7 min)
-
-If `WatchdogSupervisor` calls `MsgSend()` to `ActuatorDriver` at the same microsecond `ActuatorDriver` calls `MsgSend()` to `WatchdogSupervisor`, **both threads block forever in `STATE_SEND`**.
-
-**The QNX Architectural Rule**:
-- **Downward requests** (`Client -> Server`) use synchronous `MsgSend()`.
-- **Upward notifications / heartbeats / interrupts** (`Driver -> Supervisor`) use non-blocking 8-byte **`MsgSendPulse(coid, priority, code, value)`**, which queues inside the kernel by priority (`63` delivered ahead of `25` ahead of `10`) and returns immediately without blocking the sender!
-
----
-
-## Lab 4: Zero-Heap 64-Byte Cache-Line Ring & Castagnoli CRC-32C (8 min)
-
-Dynamic heap allocation (`malloc`/`free`) introduces unbounded latency spikes and page faults in hard real-time loops. Every structure in `include/qnx_detguard.h` is statically bounded:
-1. **Exact 1-Cache-Line Wire Frame**: `_Static_assert(sizeof(qdg_frame_t) == 64U)` packs header, monotonic `CLOCK_MONOTONIC` nanosecond timestamp, 28-byte payload, and **RFC 3720 Castagnoli CRC-32C (`0x1EDC6F41`)** into exactly 64 bytes.
-2. **False-Sharing Elimination**: `qdg_ring_t` places producer `head` and consumer `tail` `atomic_size_t` indices on separate `_Alignas(64)` cache lines so SMP cores (`x86_64` or Raspberry Pi 5 `Cortex-A76`) never bounce a shared MESI cache line.
-3. **Prove Zero Heap Symbols Yourself**:
+4. Deploy and run natively inside QNX 8.0 QEMU:
    ```bash
-   nm -u build/qdg_bench | grep -E "malloc|calloc|realloc|free" || echo "0 HEAP ALLOCATORS!"
+   scp -o User=root build/*_nto_x86_64 <qemu-ip>:/tmp/
+   ssh -l root <qemu-ip> "/tmp/test_qdg_unit_nto_x86_64 && /tmp/qdg_bench_nto_x86_64 --json"
    ```
+
+### Option B: Instant Host POSIX + 2-Process Loopback Twin (`macOS` / `Linux`)
+No SDP installed yet? Build all four binaries and run the full behavioral + QNX OS 8.0 ABI verification suite in under 2 seconds:
+```bash
+make -B all
+make test
+python3 scripts/run_codelab_grader.py
+```
 
 ---
 
-## Lab 5: QNX 8.0 Adaptive Partitioning (`APS`) & `procmgr_ability()` Lockdown (9 min)
+## Lab 1: 64-Bit `rcvid_t`, Priority Inheritance & `STATE_REPLY` Unblock (8 min)
 
-Even with priority inheritance, a runaway `while(1)` bug inside a high-priority thread can starve `procnto` or network drivers unless contained by the **QNX Adaptive Partitioning Thread Scheduler (`APS`)** and **Process Manager Abilities (`procmgr_ability`)** (`src/qdg_aps_sandbox.c`):
+### Why QNX 7.x IPC Code Breaks Silently on QNX OS 8.0
+1. **64-Bit `rcvid_t` Promotion**: In QNX 7.x, receive IDs fit in 32-bit `int`. In **QNX OS 8.0**, `rcvid_t` is a **64-bit signed integer**. Assigning `int rcvid = MsgReceive(...)` or reading `buf.pulse.value.sival_int` silently truncates the upper 32 bits, breaking `MsgReply()` and `_PULSE_CODE_UNBLOCK` cleanup!
+2. **Qnet Removal**: `<sys/netmgr.h>` and `ND_LOCAL_NODE` were retired in QNX OS 8.0; local attachment uses node `0U`.
+3. **Priority Inheritance Trap**: Passing `_NTO_CHF_FIXED_PRIORITY` to `ChannelCreate()` disables QNX microkernel priority inheritance, exposing a priority-63 Autonomous Emergency Braking (`AEB`) client to preemption by a priority-25 logger.
+4. **Unblock Reason Preservation**: On `_PULSE_CODE_UNBLOCK`, calling `MsgError(unblock_rcvid, -1)` (NOT hardcoded `ETIMEDOUT`) tells `procnto` to complete the unblock with the client's exact kernel reason (`ETIMEDOUT`, `EINTR`, etc.).
+5. **Server-Side Wire Authentication**: Rejecting corrupted CRC-32C frames on the **server** via `MsgError(rcvid, EBADMSG)` protects the safety supervisor even against compromised client processes.
 
-1. **System Partition Reserve (`>= 10%`)**: `qdg_aps_create_partition()` enforces `system_remaining_pct >= 10%` across up to 8 QNX APS partitions (`Safety_AEB = 55%`, `Cockpit_HMI = 30%`, `System = 15%`), calling `SchedCtl(SCHED_APS_CREATE_PARTITION, ...)` natively on QNX 8.0.
-2. **Critical Budget Bankruptcy Detection**: `qdg_aps_account_slice()` tracks `critical_used_ns` per `100 ms` averaging window; exceeding `critical_budget_ms` (`8 ms`) immediately latches `bankrupt_latched = true` so the supervisor transitions to `QDG_STATE_SAFE_HALT`.
-3. **Permanent Least-Privilege Drop**: Before entering the cyclic control loop, `qdg_sandbox_lock_least_privilege()` invokes:
-   ```c
-   procmgr_ability(0,
-       PROCMGR_ADN_NONROOT | PROCMGR_AOP_DENY | PROCMGR_AOP_LOCK,
-       PROCMGR_AID_FORK, PROCMGR_AID_SPAWN, PROCMGR_AID_MEM_PHYS, PROCMGR_AID_IO,
-       PROCMGR_AID_EOL);
-   ```
-   Even if a parser bug were exploited, the process is kernel-locked (`PROCMGR_AOP_LOCK`) from spawning shells or mapping raw physical memory!
+### Before (Broken QNX 7.x Pattern) vs. After (QNX OS 8.0 — `src/qdg_ipc.c`)
+```diff
+- #include <sys/netmgr.h>
+- ch->coid_self = ConnectAttach(ND_LOCAL_NODE, 0, ch->chid, _NTO_SIDE_CHANNEL, 0);
++ /* Local node is 0U in QNX OS 8.0 (Qnet / <sys/netmgr.h> removed). */
++ ch->coid_self = ConnectAttach(0U, 0, ch->chid, _NTO_SIDE_CHANNEL, 0);
+
+- int rcvid = MsgReceive(ch->chid, &buf, sizeof(buf), &info);
+- if (rcvid == 0 && buf.pulse.code == _PULSE_CODE_UNBLOCK) {
+-     (void)MsgError(buf.pulse.value.sival_int, ETIMEDOUT); /* TRUNCATES 64-bit rcvid_t! */
+- }
++ rcvid_t rcvid = MsgReceive(ch->chid, &buf, sizeof(buf), &info);
++ if (rcvid == (rcvid_t)0 && buf.pulse.code == _PULSE_CODE_UNBLOCK) {
++     rcvid_t unblock_rcvid = (rcvid_t)(intptr_t)buf.pulse.value.sival_ptr;
++     (void)MsgError(unblock_rcvid, -1); /* Full 64-bit rcvid_t + preserve unblock reason */
++ }
+```
+
+### Hands-On Verification
+```bash
+./build/test_qdg_unit --lab 1
+python3 scripts/qnx8_abi_check.py
+```
+**Expected Proof**: Priority pulses deliver `63 -> 25 -> 10`, a single-bit CRC corruption increments `msg_crc_rejected` server-side and returns `QDG_ERR_CRC_MISMATCH` (`EBADMSG`), an 8 ms client timeout unblocks cleanly from a 40 ms server stall, and the compiled QNX OS 8.0 ABI harness proves `rcvid_t = 0x0000000500001234LL` and `0x0000000900005678LL` survive untruncated.
 
 ---
 
-## Final Checkpoint: Run the Automated 6-Lab Self-Grader
+## Lab 2: Migrating Off Discontinued QNX 7.x APS to QNX OS 8.0 `SCHED_SPORADIC` (9 min)
+
+### Why `<sys/sched_aps.h>` Fails on QNX OS 8.0
+BlackBerry **discontinued and removed Adaptive Partitioning (APS)** (`<sys/sched_aps.h>` and `SchedCtl(SCHED_APS_CREATE_PARTITION, ...)`) in **QNX OS 8.0**. Any legacy code or tutorial referencing `sched_aps.h` fails to compile under QNX SDP 8.0 `qcc`.
+
+### The Authentic QNX OS 8.0 Replacement (`src/qdg_sched_sandbox.c`)
+Replace APS with POSIX/QNX OS 8.0 **`SCHED_SPORADIC`** bounded execution budgets + **`>= 10%` System CPU reserve** + per-thread **`CLOCK_THREAD_CPUTIME_ID`** overrun detection:
+- Each thread runs at foreground `sched_priority` (`63` for `Safety_AEB`) while within `sched_ss_init_budget` (`55 ms` per `100 ms` `sched_ss_repl_period`).
+- Exhausting the budget deterministically demotes the thread to background `sched_ss_low_priority` (`20`), preventing a runaway loop from starving `procnto` or sibling real-time tasks.
+- At the next replenishment period (`sched_ss_repl_period`), the kernel restores full budget and normal priority.
+
+### Before (Removed QNX 7.x APS) vs. After (QNX OS 8.0 `SCHED_SPORADIC`)
+```diff
+- #include <sys/sched_aps.h>
+- sched_aps_create_parms parms;
+- parms.name = "Safety_AEB";
+- parms.budget_percent = 55;
+- SchedCtl(SCHED_APS_CREATE_PARTITION, &parms, sizeof(parms)); /* FAILS ON QNX 8.0! */
++ pthread_attr_setinheritsched(attr, PTHREAD_EXPLICIT_SCHED);
++ pthread_attr_setschedpolicy(attr, SCHED_SPORADIC);
++ struct sched_param param;
++ memset(&param, 0, sizeof(param));
++ param.sched_priority               = t->normal_priority;  /* 63 */
++ param.sched_ss_low_priority        = t->low_priority;     /* 20 */
++ param.sched_ss_repl_period.tv_nsec = 100000000L;          /* 100 ms */
++ param.sched_ss_init_budget.tv_nsec =  55000000L;          /*  55 ms */
++ param.sched_ss_max_repl            = 1;
++ pthread_attr_setschedparam(attr, &param);
+```
+
+### Hands-On Verification
+```bash
+./build/test_qdg_unit --lab 2
+```
+**Expected Proof**: `Safety_AEB` (55%) + `Cockpit_HMI` (30%) leaves 15% for System; registering a greedy 10% task is rejected (`QDG_ERR_CAPACITY`, enforcing the `>= 10%` floor); consuming `40 ms + 20 ms = 60 ms > 55 ms` demotes `Safety_AEB` from priority `63 -> 20`; advancing past the `100 ms` replenishment window restores priority `63`.
+
+---
+
+## Lab 3: `CLOCK_THREAD_CPUTIME_ID` Overrun Pulse & Fixing `procmgr_ability()` (9 min)
+
+### Two Critical QNX OS 8.0 Security & Watchdog Details
+1. **The Silent `procmgr_ability()` Varargs Bug**:
+   In QNX OS 8.0, `procmgr_ability(pid, entry_1, entry_2, ..., PROCMGR_AID_EOL)` expects **domain (`PROCMGR_ADN_*`) + operation (`PROCMGR_AOP_*`) + ability ID (`PROCMGR_AID_*`) bitwise-OR'd into EVERY single argument**. Passing `PROCMGR_ADN_NONROOT | PROCMGR_AOP_DENY | PROCMGR_AOP_LOCK` as a separate standalone argument has low ability-ID bits equal to `0` (`PROCMGR_AID_EOL`) — terminating parsing immediately and leaving the process **completely unlocked**! Additionally, omitting `PROCMGR_ADN_ROOT` leaves root processes (such as default QNX QEMU test shells) unrestricted.
+2. **Thread CPU Execution Overrun Timer (`CLOCK_THREAD_CPUTIME_ID`)**:
+   Pairing `TimerCreate(CLOCK_THREAD_CPUTIME_ID, &ev)` + `SIGEV_PULSE_INIT(..., QDG_PULSE_CPU_OVERRUN, task_id)` + `TimerSettime(...)` counts **only actual CPU execution time** of the thread and injects a high-priority `QDG_PULSE_CPU_OVERRUN` pulse if a task exceeds its hard slice limit.
+
+### Before (Drops ZERO Privileges!) vs. After (Locked Root & Non-Root — `src/qdg_sched_sandbox.c`)
+```diff
+- procmgr_ability(
+-     0,
+-     PROCMGR_ADN_NONROOT | PROCMGR_AOP_DENY | PROCMGR_AOP_LOCK, /* BUG: low bits == AID_EOL! */
+-     PROCMGR_AID_FORK,
+-     PROCMGR_AID_SPAWN,
+-     PROCMGR_AID_EOL
+- );
++ const unsigned deny_lock =
++     PROCMGR_ADN_ROOT | PROCMGR_ADN_NONROOT | PROCMGR_AOP_DENY | PROCMGR_AOP_LOCK;
++ procmgr_ability(
++     0,
++     deny_lock | PROCMGR_AID_FORK,
++     deny_lock | PROCMGR_AID_SPAWN,
++     deny_lock | PROCMGR_AID_MEM_ADD,
++     deny_lock | PROCMGR_AID_MEM_PHYS,
++     deny_lock | PROCMGR_AID_IO,
++     deny_lock | PROCMGR_AID_PATHSPACE,
++     PROCMGR_AID_EOL
++ );
+```
+
+### Hands-On Verification
+```bash
+./build/test_qdg_unit --lab 3
+python3 scripts/qnx8_abi_check.py
+```
+**Expected Proof**: Overrunning the `8 ms` `CLOCK_THREAD_CPUTIME_ID` watchdog emits `QDG_PULSE_CPU_OVERRUN`, `qdg_sandbox_lock_least_privilege()` locks all 6 abilities for both root and non-root domains, and `qdg_sandbox_guarded_fork()` confirms `fork()` fails with `EPERM`.
+
+---
+
+## Lab 4: Zero-Heap 64B Wire Frames, Lock-Free Ring & Zero `SCHED_FIFO` Busy-Spins (7 min)
+
+### Real-Time Determinism Checklist
+1. **Zero Heap Symbols (`0` `malloc`/`calloc`/`realloc`/`free`)**: All buffers are statically sized (`_Static_assert(sizeof(qdg_frame_t) == 64U)`).
+2. **RFC 3720 Castagnoli CRC-32C (`0x1EDC6F41`)**: Exhaustively tested against all 4 RFC 3720 vectors (`"123456789" -> 0xE3069283`) and every single-bit flip across all 64 wire bytes.
+3. **Eliminate `SCHED_FIFO` Busy-Spin Starvation (`src/qdg_main.c`)**:
+   ```diff
+   - while (!atomic_load_explicit(&g_bench.server_ready, memory_order_acquire)) { /* spins! */ }
+   + pthread_mutex_lock(&g_bench.ready_mtx);
+   + while (!g_bench.server_ready) {
+   +     pthread_cond_wait(&g_bench.ready_cv, &g_bench.ready_mtx);
+   + }
+   + pthread_mutex_unlock(&g_bench.ready_mtx);
+   ```
+   And on SPSC ring full/empty backpressure, threads invoke `qdg_sleep_ns(1000ULL)` (`nanosleep`) instead of tight spin loops.
+
+### Hands-On Verification
+```bash
+./build/test_qdg_unit --lab 4
+for b in build/qdg_bench build/test_qdg_unit build/qdg_server build/qdg_client; do
+  nm -u "$b" | grep -E "(^|[[:space:]])_?(malloc|calloc|realloc|free)$" || echo "$b: 0 HEAP SYMBOLS"
+done
+```
+
+---
+
+## Lab 5: QNX OS 8.0 `/dev/detguard` Resource Manager & 2-Process Fault Isolation (7 min)
+
+### True Microkernel Separation (`src/qdg_resmgr.c`, `src/qdg_server.c`, `src/qdg_client.c`)
+Instead of running client and server inside one shared address space, **QNX-DeterministicGuard v3.0** separates them into two independent OS processes:
+- **Process 1 (`qdg_server`)**:
+  - On **QNX OS 8.0 (`__QNXNTO__`)**: Creates a `dispatch_t` via `dispatch_create()`, initializes POSIX attributes via `iofunc_attr_init(&attr, S_IFNAM | 0666U, NULL, NULL)`, mounts **`/dev/detguard`** via `resmgr_attach()`, attaches named IPC service **`qnx_detguard_v3`** via `name_attach()` + `message_attach()`, locks its own abilities via `procmgr_ability()` (denying `FORK`, `SPAWN`, `MEM_ADD`, `MEM_PHYS`, `IO`, `PATHSPACE`), and enters `dispatch_block()` / `dispatch_handler()`. Any process or shell can inspect live JSON telemetry with `cat /dev/detguard`!
+  - On **POSIX Hosts (`macOS`/`Linux`)**: Runs an identical zero-heap isolated server process over `127.0.0.1` loopback stream IPC (zero temporary socket files on disk).
+- **Process 2 (`qdg_client`)**:
+  - Connects across process boundaries (`name_open("qnx_detguard_v3", 0U)` on QNX OS 8.0; loopback port on POSIX host) and executes a live 5-step fault-injection sequence:
+    1. Valid CRC-32C actuator command → `NOMINAL`
+    2. Single-bit corrupted CRC-32C frame → server rejects with **`EBADMSG`** (`crc_rejected = 1`)
+    3. Sporadic CPU budget overrun (`60 ms > 50 ms`) → `Safety_AEB` demoted `63 → 20` + `QDG_PULSE_CPU_OVERRUN`
+    4. Sandbox capability probe → server confirms `fork()` denied with **`EPERM`**
+    5. Watchdog deadline miss (`200 ms >= 3 × 50 ms`) → latching **`SAFE_HALT`** + live `/dev/detguard` JSON telemetry snapshot!
+
+### Hands-On Live 2-Process Demo
+```bash
+# Terminal 1 (or background): launch isolated /dev/detguard supervisor server
+./build/qdg_server --port 19808 --max-reqs 10 &
+
+# Terminal 2: launch isolated client & run live 5-step fault injection
+./build/qdg_client --port 19808 --fault-demo
+
+# Run Lab 5 automated multi-process unit test:
+./build/test_qdg_unit --lab 5
+```
+
+---
+
+## Final Checkpoint: Run the Automated Behavioral & QNX OS 8.0 ABI Grader
+
 ```bash
 python3 scripts/run_codelab_grader.py
 ```
-When all `6/6` labs pass (`100/100` score), your build is verified ready for QNX SDP 8.0 QEMU & Raspberry Pi 5 deployment!
+
+### Bonus Negative-Regression Challenge (Verify the Grader Cannot Be Fooled!)
+Unlike regex-only graders, `scripts/run_codelab_grader.py` **compiles and executes** real QNX OS 8.0 ABI harnesses and behavioral C11 tests. Try any of these mutations in a scratch branch and watch the grader immediately fail with an exact diagnostic:
+1. Re-introduce `#include <sys/sched_aps.h>` → `QNX 8.0 ABI Gate` fails both static scan AND `-D__QNXNTO__=1` compilation.
+2. Change `rcvid_t rcvid` to `int rcvid` in `src/qdg_ipc.c` → fails static scan, `-Wconversion -Werror`, AND the 64-bit `0x0000000500001234LL` runtime ABI harness.
+3. Pass `PROCMGR_ADN_NONROOT | PROCMGR_AOP_DENY | PROCMGR_AOP_LOCK` as a separate argument to `procmgr_ability()` → fails the live varargs ABI inspector (`premature PROCMGR_AID_EOL`).
+
+When all `8/8` checks pass (`score: 100`), your v3.0 supervisor is verified ready for QNX SDP 8.0 QEMU and Raspberry Pi 4B/5 deployment!

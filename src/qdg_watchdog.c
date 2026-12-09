@@ -1,3 +1,6 @@
+#if defined(__QNXNTO__) && !defined(_QNX_SOURCE)
+#define _QNX_SOURCE 1
+#endif
 #include "qnx_detguard.h"
 #include <string.h>
 
@@ -152,8 +155,10 @@ qdg_status_t qdg_watchdog_ingest_frame(qdg_watchdog_t *wd,
         (void)qdg_ring_push(wd->blackbox_ring, frame);
     }
 
-    /* Recover from DEGRADED to NOMINAL only if all tasks have 0 misses & zero CRC faults */
-    if (wd->state == QDG_STATE_DEGRADED && wd->crc_faults_observed == 0U) {
+    /* Recover from DEGRADED to NOMINAL only if zero CRC faults, zero CPU overruns & 0 misses */
+    if (wd->state == QDG_STATE_DEGRADED &&
+        wd->crc_faults_observed == 0U &&
+        wd->cpu_overruns_observed == 0U) {
         bool all_healthy = true;
         for (uint32_t i = 0U; i < wd->task_count; ++i) {
             if (wd->tasks[i].consecutive_misses > 0U) {
@@ -168,12 +173,26 @@ qdg_status_t qdg_watchdog_ingest_frame(qdg_watchdog_t *wd,
     return QDG_OK;
 }
 
+void qdg_watchdog_record_cpu_overrun(qdg_watchdog_t *wd,
+                                     uint32_t subject_node_id,
+                                     uint64_t now_ns) {
+    if (wd == NULL) {
+        return;
+    }
+    wd->cpu_overruns_observed += 1U;
+    if (wd->cpu_overruns_observed >= 2U) {
+        qdg_transition_state(wd, QDG_STATE_SAFE_HALT, subject_node_id, 903U, now_ns);
+    } else {
+        qdg_transition_state(wd, QDG_STATE_DEGRADED, subject_node_id, 504U, now_ns);
+    }
+}
+
 qdg_safety_state_t qdg_watchdog_poll(qdg_watchdog_t *wd, uint64_t now_ns) {
     if (wd == NULL || wd->state == QDG_STATE_SAFE_HALT) {
         return (wd != NULL) ? wd->state : QDG_STATE_SAFE_HALT;
     }
 
-    bool any_degraded = (wd->crc_faults_observed > 0U);
+    bool any_degraded = (wd->crc_faults_observed > 0U || wd->cpu_overruns_observed > 0U);
     for (uint32_t i = 0U; i < wd->task_count; ++i) {
         qdg_task_watch_t *t = &wd->tasks[i];
         uint64_t elapsed = qdg_ns_delta(t->last_heartbeat_ns, now_ns);

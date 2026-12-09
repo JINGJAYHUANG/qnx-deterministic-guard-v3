@@ -1,3 +1,6 @@
+#if defined(__QNXNTO__) && !defined(_QNX_SOURCE)
+#define _QNX_SOURCE 1
+#endif
 #include "qnx_detguard.h"
 #include <string.h>
 
@@ -103,7 +106,7 @@ qdg_status_t qdg_frame_pack(qdg_frame_t *out_frame,
 
     memset(out_frame, 0, sizeof(*out_frame));
     out_frame->magic = QDG_FRAME_MAGIC;
-    out_frame->version = QDG_FRAME_VERSION;
+    out_frame->version = (uint8_t)QDG_FRAME_VERSION;
     out_frame->msg_type = msg_type;
     out_frame->priority = priority;
     out_frame->flags = 0U;
@@ -127,7 +130,7 @@ qdg_status_t qdg_frame_verify(const qdg_frame_t *frame) {
         return QDG_ERR_INVALID_ARG;
     }
     if (frame->magic != QDG_FRAME_MAGIC ||
-        frame->version != QDG_FRAME_VERSION ||
+        frame->version != (uint8_t)QDG_FRAME_VERSION ||
         frame->reserved_pad != 0U ||
         frame->priority == 0U) {
         return QDG_ERR_BAD_FRAME;

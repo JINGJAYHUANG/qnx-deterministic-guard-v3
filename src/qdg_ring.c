@@ -1,3 +1,6 @@
+#if defined(__QNXNTO__) && !defined(_QNX_SOURCE)
+#define _QNX_SOURCE 1
+#endif
 #include "qnx_detguard.h"
 #include <string.h>
 
