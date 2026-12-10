@@ -3,6 +3,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
 [![Standard: ISO C11](https://img.shields.io/badge/C11-Zero%20Heap%20Allocation-0284c7.svg)](include/qnx_detguard.h)
 [![Target: QNX OS 8.0](https://img.shields.io/badge/Target-QNX%20OS%208.0%20%7C%20POSIX-7c3aed.svg)](Makefile)
+[![Demo Video: YouTube 1080p](https://img.shields.io/badge/Demo%20Video-YouTube%201080p-ef4444.svg)](https://www.youtube.com/watch?v=oetZlMI-kuQ)
+
+> **1080p Narrated Demo Video**: [Watch QNX-DeterministicGuard v3.0 on YouTube](https://www.youtube.com/watch?v=oetZlMI-kuQ) · **Codelab & Grader (`100/100`)**: [`codelab/`](codelab/)
 
 **QNX-DeterministicGuard (`qnx_detguard` v3.0)** is a **zero-heap-allocation ISO C11 real-time microkernel safety supervisor, `/dev/detguard` Resource Manager, `SCHED_SPORADIC` + `CLOCK_THREAD_CPUTIME_ID` execution-budget watchdog, `procmgr_ability()` least-privilege sandbox, and hands-on QNX 7.x → QNX OS 8.0 migration codelab** built for **QNX Software Development Platform (SDP) 8.0 (`QNX Everywhere`)** with a cycle-accurate POSIX & 2-process loopback twin for `macOS` and `Linux` CI.
 
